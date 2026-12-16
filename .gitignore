@@ -1,0 +1,18 @@
+# Build outputs
+*.elf
+*.map
+*.o
+*.d
+build/
+build_*/
+
+# Arduino
+*.ino.bin
+!firmware/Cardputer_FM_Radio_v2.bin
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
