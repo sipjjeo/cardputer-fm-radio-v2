@@ -103,6 +103,27 @@ float scanProgress = 0;
 int scanFound = 0;
 unsigned long lastStatusPoll = 0;
 
+// ---- v2.1.0: synced with CardputerZero FM 2.1.0 -------------------------
+// Debounced STEREO/MONO indication (the TEA5767 pilot detector leaks,
+// AN10133 3.6.2, so the raw STEREO bit chatters on borderline signals).
+bool stereoShown = false;
+uint8_t stereoCount = 0;
+
+// Reception profile: signal-following noise reduction (SNC/HCC/SMUTE).
+enum RxProfile { RX_AUTO = 0, RX_HIFI = 1, RX_DX = 2 };
+RxProfile rxProfile = RX_AUTO;
+
+// LO injection side: LOW / HIGH / AUTO image-frequency probe (AN10133 4.5).
+enum ImageSideMode { HILO_LOW = 0, HILO_HIGH = 1, HILO_AUTO = 2 };
+int hiloMode = HILO_AUTO;
+
+// Deferred post-tune tuning intelligence.
+bool afcPending = false;
+bool hiloPending = false;
+unsigned long lastTuneMs = 0;
+
+const char* settingsFile = "/FMRadio.cfg";
+
 void pollSerial(void);
 
 // ------------------------------------------------------------------ helpers
@@ -124,6 +145,173 @@ void toast(const char* fmt, ...) {
   showMessage = true;
   messageStartTime = millis();
   dirty = true;
+}
+
+// ---- v2.1.0 tuning / indication helpers ---------------------------------
+void updateStereoIndicator() {
+  bool raw = radio.isStereo();
+  if (radio.isForcedMono()) { stereoShown = false; stereoCount = 0; return; }
+  if (raw == stereoShown) { stereoCount = 0; return; }
+  if (++stereoCount >= (raw ? 3 : 4)) { stereoShown = raw; stereoCount = 0; }
+}
+
+void markTuned() {
+  lastTuneMs = millis();
+  afcPending = true;
+  hiloPending = (hiloMode == HILO_AUTO);
+  lastStatusPoll = 0;
+}
+
+void tuneFrequency(double f) {
+  radio.setFrequency(f);
+  markTuned();
+}
+
+void applyReceptionProfile(bool announce) {
+  radio.setForcedMono(false);
+  switch (rxProfile) {
+    case RX_HIFI:
+      radio.setStereoNoiseCancel(true);
+      radio.setHighCut(false);
+      radio.setSoftMute(false);
+      break;
+    case RX_DX:
+      radio.setForcedMono(true);
+      radio.setStereoNoiseCancel(true);
+      radio.setHighCut(true);
+      radio.setSoftMute(true);
+      break;
+    default:
+      radio.setStereoNoiseCancel(true);
+      radio.setHighCut(true);
+      radio.setSoftMute(true);
+      break;
+  }
+  forcedMono = radio.isForcedMono();
+  radio.setMuted(muted);  // commit all register bits
+  if (forcedMono) { stereoShown = false; stereoCount = 0; }
+  markTuned();
+  if (announce) {
+    if (rxProfile == RX_AUTO) toast("RX AUTO: SNC+HCC+SM");
+    else if (rxProfile == RX_HIFI) toast("RX HIFI: WIDE STEREO");
+    else toast("RX DX: MONO+SNC+HCC");
+  }
+  dirty = true;
+}
+
+void cycleRxProfile() {
+  rxProfile = (RxProfile)((rxProfile + 1) % 3);
+  applyReceptionProfile(true);
+}
+
+void cycleImageSide() {
+  hiloMode = (hiloMode + 1) % 3;
+  if (hiloMode != HILO_AUTO) radio.setHighSideInjection(hiloMode == HILO_HIGH);
+  tuneFrequency(frequency);
+  if (hiloMode == HILO_LOW) toast("IMAGE SIDE: LOW");
+  else if (hiloMode == HILO_HIGH) toast("IMAGE SIDE: HIGH");
+  else toast("IMAGE SIDE: AUTO");
+}
+
+void saveSettings() {
+  if (!sdAvailable) return;
+  File f = SD.open(settingsFile, FILE_WRITE);
+  if (!f) return;
+  f.printf("rx=%d\nhilo=%d\n", (int)rxProfile, hiloMode);
+  f.close();
+}
+
+void loadSettings() {
+  File f = SD.open(settingsFile, FILE_READ);
+  if (!f) return;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    int eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    String k = line.substring(0, eq);
+    String v = line.substring(eq + 1);
+    if (k == "rx") {
+      int n = v.toInt();
+      if (n >= 0 && n <= 2) rxProfile = (RxProfile)n;
+    } else if (k == "hilo") {
+      int n = v.toInt();
+      if (n >= 0 && n <= 2) {
+        hiloMode = n;
+        if (n != HILO_AUTO) radio.setHighSideInjection(n == HILO_HIGH);
+      }
+    }
+  }
+  f.close();
+}
+
+int probeLevel(double mhz) {
+  radio.setFrequency(mhz);
+  delay(32);                     // PLL lock + level ADC settling
+  if (!radio.update()) return -1;
+  return radio.rawLevel();
+}
+
+// AN10133 4.5: measure the RF level at f+450 kHz and f-450 kHz (the image
+// slots of the two LO injection sides) and keep the quieter side.
+void autoImageSide() {
+  if (scanActive || hiloMode != HILO_AUTO) return;
+  double f = frequency;
+  bool wasMuted = muted;
+  if (!wasMuted) radio.setMuted(true);
+
+  int lvlHi = (f + 0.45 <= topFrequency + 0.05) ? probeLevel(f + 0.45) : 0;
+  int lvlLo = (f - 0.45 >= bottomFrequency - 0.05) ? probeLevel(f - 0.45) : 0;
+  if (lvlHi >= 0 && lvlLo >= 0) {
+    if (lvlHi + 1 < lvlLo) radio.setHighSideInjection(true);
+    else if (lvlLo + 1 < lvlHi) radio.setHighSideInjection(false);
+  }
+  radio.setFrequency(f);
+  delay(20);
+  if (!wasMuted) radio.setMuted(false);
+  radio.update();
+}
+
+// IF-counter centring (digital AFC): nominal 225 kHz IF reads ~55 with the
+// 32.768 kHz crystal; 1 count = 4096 Hz, 1 PLL step = 8.192 kHz.
+void afcAlign() {
+  if (scanActive) return;
+  if (!radio.measureIf(30)) return;
+  if (radio.rawLevel() < 4) return;
+  int ifc = (int)radio.ifCounter();
+  if (ifc < 0x20 || ifc > 0x50) return;
+  int delta = ifc - 55;
+  if (delta > 12) delta = 12;
+  if (delta < -12) delta = -12;
+  if (delta == 0) return;
+  double stepHz = radio.use32kCrystal() ? 8192.0 : 12500.0;
+  double errHz = (double)delta * (radio.use32kCrystal() ? 4096.0 : 4062.5);
+  int steps = (int)lround(errHz / stepHz);
+  if (steps > 3) steps = 3;
+  if (steps < -3) steps = -3;
+  if (steps == 0) return;
+  int dir = radio.isHighSideInjection() ? -1 : 1;
+  if (!radio.nudgePll(dir * steps)) return;
+  radio.measureIf(30);
+}
+
+// Run the deferred tuning steps from loop() after a retune has settled.
+void serviceTuning() {
+  if (scanActive || entering) return;
+  unsigned long now = millis();
+  if (hiloPending && now - lastTuneMs >= 120) {
+    hiloPending = false;
+    autoImageSide();
+    lastTuneMs = millis();
+    afcPending = true;
+    lastStatusPoll = 0;
+    dirty = true;
+  } else if (afcPending && now - lastTuneMs >= 150) {
+    afcPending = false;
+    afcAlign();
+    lastStatusPoll = 0;
+    dirty = true;
+  }
 }
 
 int findSavedIndex(double target) {
@@ -166,7 +354,7 @@ void drawHeader() {
     chip = "MUTE"; col = C_RED;
   } else if (forcedMono) {
     chip = "MONO"; col = C_AMBER;
-  } else if (radio.isStereo()) {
+  } else if (stereoShown) {
     chip = "STEREO"; col = C_GREEN;
   } else {
     chip = "MONO"; col = C_SLATE;
@@ -261,10 +449,10 @@ void drawStatusRow() {
 
 static const char* kHints[] = {
   "/ , list   [] seek   d save",
-  "x delete   c mode   m mute",
-  "s scan   f mono   . ; fine",
-  "0-9 tune   Enter confirm",
-  "Fn+/- light   Enter retune"
+  "x delete  c mode  m mute",
+  "s scan  f mono  . ; fine",
+  "0-9 tune  Enter ok  o rx",
+  "g image  Fn+/- light  retune"
 };
 
 void drawFooter() {
@@ -354,7 +542,6 @@ void drawUI() {
     canvas.pushSprite(0, 0);
     return;
   }
-  radio.update();
   canvas.fillScreen(C_BG);
   if (entering) {
     drawEntryModal();
@@ -472,7 +659,7 @@ void deleteCurrentStation() {
       int newIdx = navIdxBefore < 0 ? 0 : navIdxBefore;
       if (newIdx >= stationCount) newIdx = stationCount - 1;
       frequency = stationFrequencies[newIdx];
-      radio.setFrequency(frequency);
+      tuneFrequency(frequency);
     }
   }
   toast("Deleted %.2f", deletedFrequency);
@@ -539,14 +726,15 @@ void prescanStations() {
   scanProgress = 1.0f;
 
   if (cancelled) {
+    markTuned();
     toast("Scan stopped");
   } else if (stationCount > 0) {
     frequency = stationFrequencies[0];
-    radio.setFrequency(frequency);
+    tuneFrequency(frequency);
     toast("Found %d stations", stationCount);
   } else {
     frequency = bottomFrequency;
-    radio.setFrequency(frequency);
+    tuneFrequency(frequency);
     toast("No stations found");
   }
   dirty = true;
@@ -614,12 +802,14 @@ void seekStation(int dir) {
   radio.setMuted(muted);
   if (found) {
     frequency = foundF;
-    radio.setFrequency(frequency);
+    tuneFrequency(frequency);
     if (currentMode == SCANNED) addScannedStation(foundF, foundL);
     toast("Found %.2f", foundF);
   } else if (cancelled) {
+    tuneFrequency(frequency);
     toast("Seek stopped");
   } else {
+    tuneFrequency(frequency);
     toast("No station found");
   }
   dirty = true;
@@ -637,6 +827,7 @@ void toggleMute() {
 void toggleForcedMono() {
   forcedMono = !forcedMono;
   radio.setForcedMono(forcedMono);
+  if (forcedMono) { stereoShown = false; stereoCount = 0; }
   toast(forcedMono ? "Forced mono" : "Stereo allowed");
   dirty = true;
 }
@@ -645,13 +836,13 @@ void tuneBy(double step) {
   frequency = roundedFrequency(frequency + step);
   if (frequency > topFrequency + 0.0005) frequency = bottomFrequency;
   if (frequency < bottomFrequency - 0.0005) frequency = topFrequency;
-  radio.setFrequency(frequency);
+  tuneFrequency(frequency);
   dirty = true;
 }
 
 void retune() {
   frequency = roundedFrequency(clampFrequency(frequency));
-  radio.setFrequency(frequency);
+  tuneFrequency(frequency);
   dirty = true;
 }
 
@@ -661,7 +852,7 @@ void handleNextPrev(int dir) {
   if (idx < 0) idx = (dir > 0) ? stationCount - 1 : 0;
   idx = (idx + dir + stationCount) % stationCount;
   frequency = stationFrequencies[idx];
-  radio.setFrequency(frequency);
+  tuneFrequency(frequency);
   dirty = true;
 }
 
@@ -674,7 +865,7 @@ void cycleMode() {
     copySavedStationsToNavigation();
     if (stationCount > 0) {
       frequency = stationFrequencies[0];
-      radio.setFrequency(frequency);
+      tuneFrequency(frequency);
     } else {
       toast("No saved stations");
     }
@@ -738,7 +929,7 @@ void confirmEntry() {
   entering = false;
   entryText = "";
   frequency = v;
-  radio.setFrequency(frequency);
+  tuneFrequency(frequency);
   dirty = true;
 }
 
@@ -774,6 +965,8 @@ void handleChar(char c) {
   if (c == ']') { seekStation(+1); return; }
   if (c == '[') { seekStation(-1); return; }
   if (c == 's') { rescanOrReload(); return; }
+  if (c == 'o') { cycleRxProfile(); saveSettings(); return; }
+  if (c == 'g') { cycleImageSide(); saveSettings(); return; }
   if (c == '.') { tuneBy(-fineTuneStep); return; }
   if (c == ';') { tuneBy(+fineTuneStep); return; }
   if (c == '`') { return; }
@@ -893,10 +1086,18 @@ void setup() {
   if (!radio.begin(&Wire)) {
     Serial.println("TEA5767 not found on I2C");
   }
+  radio.set32kCrystal(true);
+  radio.setStereoNoiseCancel(true);
+  radio.setHighCut(true);
+  radio.setSoftMute(true);
 
   SPI.begin(sdSpiSckPin, sdSpiMisoPin, sdSpiMosiPin, sdSpiCsPin);
   sdAvailable = SD.begin(sdSpiCsPin, SPI, sdSpiFrequency);
-  if (sdAvailable) loadSavedStationList(false);
+  if (sdAvailable) {
+    loadSavedStationList(false);
+    loadSettings();
+  }
+  applyReceptionProfile(false);
 
   if (currentMode == SAVED && !sdAvailable) {
     currentMode = SCANNED;
@@ -913,7 +1114,7 @@ void setup() {
       toast("No saved stations");
     }
     // 即使没有已存台，上电也要把调谐字写进芯片，否则芯片停在默认状态，读数无意义
-    radio.setFrequency(frequency);
+    tuneFrequency(frequency);
     dirty = true;
     drawUI();
   }
@@ -924,15 +1125,22 @@ void loop() {
   M5Cardputer.update();
   pollSerial();
   handleKeys();
+  serviceTuning();
 
   unsigned long now = millis();
   if (showMessage && (now - messageStartTime >= messageDuration)) {
     showMessage = false;
     dirty = true;
   }
-  if (dirty || (now - lastStatusPoll >= 500)) {
+  // Fast status polling for 900 ms after a retune, then 180 ms (v2.0/v2.1).
+  unsigned long interval = (now - lastTuneMs < 900) ? 35 : 180;
+  if (now - lastStatusPoll >= interval) {
     lastStatusPoll = now;
-    if (!scanActive) drawUI();
+    if (!scanActive) {
+      if (radio.update()) updateStereoIndicator();
+      dirty = true;
+    }
   }
+  if (dirty && !scanActive) drawUI();
   delay(5);
 }

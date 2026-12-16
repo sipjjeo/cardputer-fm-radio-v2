@@ -45,6 +45,8 @@ class TEA5767 {
   void setHighCut(bool v) { _hcc = v; }
   void setStereoNoiseCancel(bool v) { _snc = v; }
   void setDeEmphasis75(bool v) { _de75 = v; }
+  bool isHighSideInjection() const { return _highSide; }
+  bool use32kCrystal() const { return _use32k; }
 
   // ---- tuning ----
   // N = 4 * (f_RF +/- f_IF) / f_ref ; f_IF = 225 kHz, f_ref = 32.768 kHz (or 50 kHz for 13 MHz xtal)
@@ -82,6 +84,27 @@ class TEA5767 {
     _level = (r[3] >> 4) & 0x0F;
     _ci = r[3] & 0x0E;
     return true;
+  }
+
+  // Fresh IF-counter / status read per AN10133 section 4.3: the 7-bit IF
+  // counter is not continuously updated, so a write to the tuner is required
+  // before each read, followed by a wait of at least 27 ms (15.625 ms
+  // counting window plus margin).
+  bool measureIf(uint16_t waitMs = 30) {
+    if (!writeRegs()) return false;
+    if (waitMs < 28) waitMs = 28;
+    delay(waitMs);
+    return update();
+  }
+
+  // Add delta PLL counts (one count = f_ref/4: 8.192 kHz with the 32.768 kHz
+  // crystal) to the tuned frequency; used by the IF-counter centring (AFC).
+  bool nudgePll(int delta) {
+    int p = (int)_pll + delta;
+    if (p < 0) p = 0;
+    if (p > 0x3FFF) p = 0x3FFF;
+    _pll = (uint16_t)p;
+    return writeRegs();
   }
 
   uint8_t rawLevel() const { return _level; }

@@ -10,8 +10,8 @@
 </p>
 <p align="center">
   <a href="https://github.com/sipjjeo/cardputer-fm-radio-v2/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/sipjjeo/cardputer-fm-radio-v2?style=flat-square&color=F87171"></a>
-  <img alt="Firmware" src="https://img.shields.io/badge/firmware-v2.0.0-131C30?style=flat-square">
-  <img alt="Size" src="https://img.shields.io/badge/app.bin-645%20KB-64748B?style=flat-square">
+  <img alt="Firmware" src="https://img.shields.io/badge/firmware-v2.1.0-131C30?style=flat-square">
+  <img alt="Size" src="https://img.shields.io/badge/app.bin-632%20KB-64748B?style=flat-square">
   <img alt="I2C" src="https://img.shields.io/badge/I2C-0x60-8D9BB8?style=flat-square">
 </p>
 
@@ -46,6 +46,9 @@
 | 🔇 | **静音 / 强制单声道** | `m` 静音、`f` 单声道 ↔ 立体声切换 |
 | 💡 | **Fn + `+` / `-` 亮度** | 屏幕亮度 32 步进（音量控制见下方说明） |
 | 📟 | **屏幕旋转自适应** | 自动规避 M5GFX 0.3.1 对 ST7789V2 面板的 `rotation_offset`，不再出现 90° 歪屏 |
+| 🔇 | **信号跟随式降噪（v2.1.0，默认 AUTO）** | 开启 TEA5767 芯片自带 SNC（立体声弱信号平滑混向单声道）、HCC（高切压嘶声）、SMUTE（软静音无咔哒）；`o` 键在 AUTO / HIFI / DX 三档间切换（HIFI 关软静音与高切；DX 强制单声道） |
+| 🎯 | **深度调谐（v2.1.0）** | 每次调台稳定后：先按 AN10133 §4.5 探测 ±450 kHz 镜像频点自动选低/高侧本振注入（`g` 键在 IMAGE LOW/HIGH/AUTO 间切换），再用 7 位 IF 计数器（写→≥27 ms→读，225 kHz≈55）做数字 AFC 对中（8.192 kHz 步进，限幅 ±3 步） |
+| 🛡️ | **STEREO 徽标去抖（v2.1.0）** | 连续 3 次读到立体声才显示 STEREO、连续 4 次读单声道才退回 MONO，弱台边缘不再乱跳；调台后 900 ms 内 35 ms 快速回读状态，之后 180 ms |
 
 ---
 
@@ -79,6 +82,8 @@
 | `d` / `x` | 保存当前频率到 SD / 从 SD 删除当前频率 |
 | `m` | 静音开 / 关 |
 | `f` | 强制单声道 / 恢复立体声 |
+| `o` | 接收档位：AUTO（SNC+HCC+软静音）→ HIFI → DX（并存 SD `/FMRadio.cfg`） |
+| `g` | 镜像抑制本振侧：LOW → HIGH → AUTO（默认 AUTO，并存 SD `/FMRadio.cfg`） |
 | `Enter` | 重设当前频率（关闭提示条） |
 | `Fn` + `=`（即 `+`） / `Fn` + `-` | 屏幕亮度 + / − |
 
@@ -159,6 +164,12 @@ cardputer-fm-radio-v2/
 
 ## 🧾 版本与更新
 
+- **v2.1.0** — 与 CardputerZero FM 2.1.0 同步的接收可靠性升级：
+  - STEREO/MONO 徽标去抖（连续 3 次立体声点亮、4 次单声道熄灭）；
+  - 默认开启芯片 SNC + HCC + 软静音（AUTO 档），`o` 键切换 AUTO / HIFI / DX 并写入 SD `/FMRadio.cfg`；
+  - IF 计数器按 AN10133 先写后读（≥27 ms），据此做数字 AFC 对中（±3 PLL 步内，8.192 kHz 步进）；
+  - 新增 `IMAGE SIDE` 自动/手动本振注入侧选择（LOW / HIGH / AUTO，AUTO 探测 ±450 kHz 镜像槽）；
+  - 调台后 900 ms 内 35 ms 快速状态轮询，之后 180 ms（原 500 ms）。
 - **v2.0.0** — 首个公开版本：全新 UI、完整 FM 功能、TEA5767 驱动本机化、0x60 地址修复、弱信号立体声判据、旋转自适应、状态栏防重叠。详见 [docs/release_notes_v2.0.0.md](docs/release_notes_v2.0.0.md)。
 
 ---
