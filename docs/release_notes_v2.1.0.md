@@ -31,7 +31,7 @@
 
 | 文件 | 说明 | 刷写地址 |
 |---|---|---|
-| `Cardputer_FM_Radio_v2.bin` | 应用固件 | `0x10000` |
+| `Cardputer_FM_Radio_v2.bin` | 应用固件（647,568 字节，编译通过：app 647,415 B / 49% flash，全局变量 33,604 B / 10% RAM） | `0x10000` |
 | `Cardputer_FM_Radio_v2-v2.1.0-source.zip` | 源码包 | — |
 | `RadioSta.txt` | SD 卡存台示例 | 放 SD 根目录 |
 | `SHA256SUMS.txt` | 校验和 | — |
