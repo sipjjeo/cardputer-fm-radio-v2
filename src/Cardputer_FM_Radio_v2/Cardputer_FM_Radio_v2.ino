@@ -192,9 +192,9 @@ void applyReceptionProfile(bool announce) {
   if (forcedMono) { stereoShown = false; stereoCount = 0; }
   markTuned();
   if (announce) {
-    if (rxProfile == RX_AUTO) toast("RX AUTO: SNC+HCC+SM");
-    else if (rxProfile == RX_HIFI) toast("RX HIFI: WIDE STEREO");
-    else toast("RX DX: MONO+SNC+HCC");
+    if (rxProfile == RX_AUTO) toast("RX AUTO: SNC+HCC");
+    else if (rxProfile == RX_HIFI) toast("RX HIFI: STEREO");
+    else toast("RX DX: MONO+SNC");
   }
   dirty = true;
 }
@@ -461,6 +461,7 @@ void drawFooter() {
   canvas.setTextDatum(middle_center);
   if (showMessage) {
     canvas.setFont(&fonts::FreeSansBold12pt7b);
+    if (canvas.textWidth(messageText) > W - 12) canvas.setFont(&fonts::FreeSansBold9pt7b);
     canvas.setTextColor(C_AMBER);
     canvas.drawString(messageText, W / 2, 126);
   } else {
